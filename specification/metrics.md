@@ -270,6 +270,57 @@ GROUP BY end_reason
 ORDER BY sessions DESC;
 ```
 
+## 8. Dropped frames
+
+**Definition.** How many of the video frames a player decoded it had to drop. The optional
+`droppedFrames` and `totalFrames` fields (EPAS 0.8.0) are cumulative session totals that never
+decrease, carried on `heartbeat` and on the final `stopped`; the largest value seen for a session
+is therefore its final total. Reported two ways:
+
+- **Dropped frame rate** = `sum(max(droppedFrames)) / sum(max(totalFrames))` over sessions,
+  counting only sessions that report `totalFrames > 0` (a session that never reports a frame total
+  is excluded, not treated as zero).
+- **Views with dropped frames** = share of those reporting sessions whose `max(droppedFrames) > 0`.
+
+```sql
+WITH per_session AS (
+    SELECT
+        sessionId,
+        -- cumulative + monotonic, so the max is the session's final total; a missing
+        -- field reads as 0 via JSONExtractUInt and is dominated by the real values
+        max(JSONExtractUInt(payload, 'droppedFrames')) AS dropped,
+        max(JSONExtractUInt(payload, 'totalFrames'))   AS total
+    FROM epas_<shardId>
+    WHERE event IN ('heartbeat', 'stopped')
+    GROUP BY sessionId
+    -- only sessions that actually reported a frame total
+    HAVING total > 0
+)
+SELECT
+    round(sum(dropped) / sum(total), 6)             AS dropped_frame_rate,
+    round(100 * countIf(dropped > 0) / count(), 2)  AS pct_views_with_dropped_frames
+FROM per_session;
+```
+
+## 9. Live latency
+
+**Definition.** How far behind the live edge viewers are, from the optional `liveLatencyMs` field
+(EPAS 0.8.0) on `heartbeat` events. A client sends it only for live content and omits it when
+unknown or negative, so each heartbeat that carries it is one sample. Reported as the median (p50)
+and 95th percentile (p95) in milliseconds; because every heartbeat is a sample, the quantiles are
+weighted by watch time.
+
+```sql
+SELECT
+    quantileExact(0.50)(JSONExtractUInt(payload, 'liveLatencyMs')) AS live_latency_p50_ms,
+    quantileExact(0.95)(JSONExtractUInt(payload, 'liveLatencyMs')) AS live_latency_p95_ms
+FROM epas_<shardId>
+WHERE event = 'heartbeat'
+  -- only heartbeats that actually carry the field (JSONExtractUInt would read a
+  -- missing key as 0 and bias the quantiles toward zero)
+  AND JSONHas(payload, 'liveLatencyMs');
+```
+
 ## Known SDK deviations
 
 Some client SDKs currently emit events that deviate from the flow these metrics assume. Until the

@@ -188,10 +188,25 @@ The interval SHOULD be agreed upon between client and server.
   playhead: 0,
   duration: 0,
   payload?: {
+    droppedFrames?: 0,   // cumulative video frames dropped this session (integer)
+    totalFrames?: 0,     // cumulative video frames decoded this session, dropped included (integer)
+    liveLatencyMs?: 0,   // live only: ms behind the live edge (integer)
   }
 }
 ```
- 
+
+The `payload` and all three of its fields are OPTIONAL (introduced in EPAS 0.8.0):
+
+- A client MUST omit a field it cannot measure — never send `0`, `-1` or `null` as "unknown".
+- `droppedFrames` and `totalFrames` are session totals since `init`, in integer frames, and MUST
+  NOT decrease within a session. A client whose player resets its counters (e.g. on a decoder
+  re-init) keeps its own running total.
+- `liveLatencyMs` is sent only when the content is live; it MUST be omitted when negative (clock
+  skew) or not finite.
+- A client SHOULD send these fields only when the eventsink advertised `epasVersion >= 0.8.0` in
+  the init response — an older eventsink rejects a heartbeat carrying a payload with HTTP `400`
+  (the same handshake rule as the `sdk` field, see [Server-populated fields](#server-populated-fields)).
+
 #### loading
 
 Sent when the contentUrl has been attached to the client player.
@@ -362,9 +377,17 @@ Can be sent after init.
   duration: 0,
   payload: {
     reason: "", // eg. "ended", "aborted", "error"
+    droppedFrames?: 0, // session total video frames dropped (integer)
+    totalFrames?: 0,   // session total video frames decoded, dropped included (integer)
   }
 }
 ```
+
+`reason` is REQUIRED. `droppedFrames` and `totalFrames` are OPTIONAL (introduced in EPAS 0.8.0)
+and carry the session's final totals; they follow the same rules as on
+[heartbeat](#heartbeat) — integer frames, cumulative since `init`, never decreasing, and omitted
+(never `0`/`-1`/`null`) when the platform cannot measure them. There is no `liveLatencyMs` on
+`stopped`.
 
 #### error
 

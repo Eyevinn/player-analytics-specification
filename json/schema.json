@@ -382,6 +382,24 @@
                             ],
                             "type": "string"
                         },
+                        "payload": {
+                            "additionalProperties": false,
+                            "properties": {
+                                "droppedFrames": {
+                                    "description": "Video frames dropped so far in this session (cumulative, never decreases). Integer.",
+                                    "type": "number"
+                                },
+                                "liveLatencyMs": {
+                                    "description": "Live content only: wall-clock time minus the program date-time of the current playhead, in integer milliseconds. Omit for VOD, when unknown, or when negative.",
+                                    "type": "number"
+                                },
+                                "totalFrames": {
+                                    "description": "Video frames decoded so far in this session, dropped ones included (cumulative). Integer. Omit if the platform cannot report it.",
+                                    "type": "number"
+                                }
+                            },
+                            "type": "object"
+                        },
                         "playhead": {
                             "description": "The current playhead position as an integer number of milliseconds. If the\ncontent is Live this SHOULD be the UTC time in milliseconds. `-1` if unknown.",
                             "type": "number"
@@ -841,8 +859,16 @@
                         "payload": {
                             "additionalProperties": false,
                             "properties": {
+                                "droppedFrames": {
+                                    "description": "Video frames dropped during this session (cumulative session total, never decreases). Integer.",
+                                    "type": "number"
+                                },
                                 "reason": {
                                     "type": "string"
+                                },
+                                "totalFrames": {
+                                    "description": "Video frames decoded during this session, dropped ones included (cumulative session total). Integer. Omit if the platform cannot report it.",
+                                    "type": "number"
                                 }
                             },
                             "required": [
