@@ -14,7 +14,10 @@
   ],
   "main": "index.js",
   "types": "./specification/typescript/index.ts",
-  "repository": "git@github.com:Eyevinn/player-analytics-specification.git",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Eyevinn/player-analytics-specification.git"
+  },
   "homepage": "https://analytics.apps.osaas.io",
   "author": "Eyevinn Technology <work@eyevinn.se>",
   "contributors": [
