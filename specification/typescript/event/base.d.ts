@@ -18,6 +18,8 @@ export type TEventType =
   | "seeked"
   | "stopped"
   | "bitrate_changed"
+  | "audio_track_changed"
+  | "text_track_changed"
   | "error"
   | "warning";
 

@@ -4,6 +4,10 @@
         "PlayerAnalyticsClientModule": {
             "additionalProperties": false,
             "properties": {
+                "audioTrackChanged": {
+                    "additionalProperties": false,
+                    "type": "object"
+                },
                 "bitrateChanged": {
                     "additionalProperties": false,
                     "type": "object"
@@ -60,12 +64,17 @@
                     "additionalProperties": false,
                     "type": "object"
                 },
+                "textTrackChanged": {
+                    "additionalProperties": false,
+                    "type": "object"
+                },
                 "warning": {
                     "additionalProperties": false,
                     "type": "object"
                 }
             },
             "required": [
+                "audioTrackChanged",
                 "bitrateChanged",
                 "buffered",
                 "buffering",
@@ -80,6 +89,7 @@
                 "seeked",
                 "seeking",
                 "stopped",
+                "textTrackChanged",
                 "warning"
             ],
             "type": "object"
@@ -90,6 +100,91 @@
         },
         "TPlayerAnalyticsEvent": {
             "anyOf": [
+                {
+                    "additionalProperties": false,
+                    "properties": {
+                        "domain": {
+                            "description": "OPTIONAL. Populated by the ingest server, NOT by the client.\n\nThe server SHOULD derive this from the request's HTTP `Origin` header\n(the scheme + host + optional port of the page that produced the event,\ne.g. \"https://example.com\"). It MUST NOT be trusted as a client-supplied\nvalue. When the `Origin` header is absent, the field is omitted entirely\n(it is never set to an empty string or a placeholder).",
+                            "type": "string"
+                        },
+                        "duration": {
+                            "description": "The duration of the content as an integer number of milliseconds. VOD =\nlength of stream; Live = live edge in UTC (milliseconds). `-1` if unknown.",
+                            "type": "number"
+                        },
+                        "event": {
+                            "enum": [
+                                "audio_track_changed"
+                            ],
+                            "type": "string"
+                        },
+                        "payload": {
+                            "additionalProperties": false,
+                            "properties": {
+                                "channels": {
+                                    "type": "number"
+                                },
+                                "codec": {
+                                    "description": "RFC 6381 codec string.",
+                                    "type": "string"
+                                },
+                                "enabled": {
+                                    "description": "REQUIRED. Whether an audio track is selected. `false` means no audio track\nis selected; when `false` the client MUST omit every other field.",
+                                    "type": "boolean"
+                                },
+                                "label": {
+                                    "type": "string"
+                                },
+                                "language": {
+                                    "description": "BCP 47 language tag, sent as the stream declares it (not normalised).",
+                                    "type": "string"
+                                }
+                            },
+                            "required": [
+                                "enabled"
+                            ],
+                            "type": "object"
+                        },
+                        "playhead": {
+                            "description": "The current playhead position as an integer number of milliseconds. If the\ncontent is Live this SHOULD be the UTC time in milliseconds. `-1` if unknown.",
+                            "type": "number"
+                        },
+                        "sdk": {
+                            "additionalProperties": false,
+                            "description": "OPTIONAL. Identifies the client SDK that produced the event.\n\nA client that sends `sdk` declares that it emits `playhead` and `duration`\nas integer milliseconds, so the server trusts those values and does not\nconvert them. `name` is free text; the Eyevinn SDKs use `web`, `swift`,\nand `android`. Both `name` and `version` are required and no other keys\nare allowed.",
+                            "properties": {
+                                "name": {
+                                    "type": "string"
+                                },
+                                "version": {
+                                    "type": "string"
+                                }
+                            },
+                            "required": [
+                                "name",
+                                "version"
+                            ],
+                            "type": "object"
+                        },
+                        "sessionId": {
+                            "type": "string"
+                        },
+                        "shardId": {
+                            "type": "string"
+                        },
+                        "timestamp": {
+                            "type": "number"
+                        }
+                    },
+                    "required": [
+                        "duration",
+                        "event",
+                        "payload",
+                        "playhead",
+                        "sessionId",
+                        "timestamp"
+                    ],
+                    "type": "object"
+                },
                 {
                     "additionalProperties": false,
                     "properties": {
@@ -873,6 +968,95 @@
                             },
                             "required": [
                                 "reason"
+                            ],
+                            "type": "object"
+                        },
+                        "playhead": {
+                            "description": "The current playhead position as an integer number of milliseconds. If the\ncontent is Live this SHOULD be the UTC time in milliseconds. `-1` if unknown.",
+                            "type": "number"
+                        },
+                        "sdk": {
+                            "additionalProperties": false,
+                            "description": "OPTIONAL. Identifies the client SDK that produced the event.\n\nA client that sends `sdk` declares that it emits `playhead` and `duration`\nas integer milliseconds, so the server trusts those values and does not\nconvert them. `name` is free text; the Eyevinn SDKs use `web`, `swift`,\nand `android`. Both `name` and `version` are required and no other keys\nare allowed.",
+                            "properties": {
+                                "name": {
+                                    "type": "string"
+                                },
+                                "version": {
+                                    "type": "string"
+                                }
+                            },
+                            "required": [
+                                "name",
+                                "version"
+                            ],
+                            "type": "object"
+                        },
+                        "sessionId": {
+                            "type": "string"
+                        },
+                        "shardId": {
+                            "type": "string"
+                        },
+                        "timestamp": {
+                            "type": "number"
+                        }
+                    },
+                    "required": [
+                        "duration",
+                        "event",
+                        "payload",
+                        "playhead",
+                        "sessionId",
+                        "timestamp"
+                    ],
+                    "type": "object"
+                },
+                {
+                    "additionalProperties": false,
+                    "properties": {
+                        "domain": {
+                            "description": "OPTIONAL. Populated by the ingest server, NOT by the client.\n\nThe server SHOULD derive this from the request's HTTP `Origin` header\n(the scheme + host + optional port of the page that produced the event,\ne.g. \"https://example.com\"). It MUST NOT be trusted as a client-supplied\nvalue. When the `Origin` header is absent, the field is omitted entirely\n(it is never set to an empty string or a placeholder).",
+                            "type": "string"
+                        },
+                        "duration": {
+                            "description": "The duration of the content as an integer number of milliseconds. VOD =\nlength of stream; Live = live edge in UTC (milliseconds). `-1` if unknown.",
+                            "type": "number"
+                        },
+                        "event": {
+                            "enum": [
+                                "text_track_changed"
+                            ],
+                            "type": "string"
+                        },
+                        "payload": {
+                            "additionalProperties": false,
+                            "properties": {
+                                "enabled": {
+                                    "description": "REQUIRED. Whether a text (subtitle/caption) track is selected. `false`\nmeans subtitles/captions are off; when `false` the client MUST omit every\nother field.",
+                                    "type": "boolean"
+                                },
+                                "forced": {
+                                    "description": "`true` when the track is a forced track shown automatically.",
+                                    "type": "boolean"
+                                },
+                                "kind": {
+                                    "enum": [
+                                        "captions",
+                                        "subtitles"
+                                    ],
+                                    "type": "string"
+                                },
+                                "label": {
+                                    "type": "string"
+                                },
+                                "language": {
+                                    "description": "BCP 47 language tag, sent as the stream declares it (not normalised).",
+                                    "type": "string"
+                                }
+                            },
+                            "required": [
+                                "enabled"
                             ],
                             "type": "object"
                         },

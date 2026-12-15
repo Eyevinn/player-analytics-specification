@@ -11,6 +11,8 @@ import type {
   TSeekingEvent,
   TSeekedEvent,
   TBitrateChangedEvent,
+  TAudioTrackChangedEvent,
+  TTextTrackChangedEvent,
   TErrorEvent,
   TWarningEvent,
   TMetadataEvent
@@ -31,6 +33,8 @@ export interface PlayerAnalyticsClientModule {
   seeking: (data: TSeekingEvent) => void;
   seeked: (data: TSeekedEvent) => void;
   bitrateChanged: (data: TBitrateChangedEvent) => void;
+  audioTrackChanged: (data: TAudioTrackChangedEvent) => void;
+  textTrackChanged: (data: TTextTrackChangedEvent) => void;
   error: (data: TErrorEvent) => void;
   warning: (data: TWarningEvent) => void;
   stopped: (data: TStoppedEvent) => void;
@@ -47,6 +51,8 @@ export type TPlayerAnalyticsEvent = TInitEvent |
   TSeekingEvent |
   TSeekedEvent |
   TBitrateChangedEvent |
+  TAudioTrackChangedEvent |
+  TTextTrackChangedEvent |
   TErrorEvent |
   TWarningEvent |
   TStoppedEvent |

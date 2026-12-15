@@ -321,6 +321,199 @@ WHERE event = 'heartbeat'
   AND JSONHas(payload, 'liveLatencyMs');
 ```
 
+## 10. Audio and subtitle selection
+
+**Definition.** Which audio language and subtitle state each view used, from the
+`audio_track_changed` and `text_track_changed` events (EPAS 0.9.0). A client sends each event
+once with the initial selection and once on every change, never resending an unchanged selection,
+so each row is a distinct selection with its own `timestamp`. `payload.enabled` is `false` when no
+audio track is selected (audio) or subtitles/captions are off (text); when `false` the other
+fields are omitted. `payload.language` is the BCP 47 tag as the stream declares it; it is grouped
+by the lowercased primary subtag (`en-US` and `en` fold together), matching the client rule that
+the language is not normalised on the wire.
+
+Because the events are additive and new in 0.9.0, a view produces these rows only when its SDK
+emits the events (see [Known SDK deviations](#known-sdk-deviations)); views from older clients
+fall into `(not reported)`.
+
+### 10.1 Start audio language / start subtitle state
+
+**Definition.** The selection a view started with. For each session and each track kind, the start
+selection is the **last track event at or before the session's first `playing`**; if there is no
+track event at or before the first `playing` (or the session has no `playing`), the **first track
+event** of the session is used; if the session has no track event of that kind at all, the start
+is `(not reported)`. The primary subtag is lowercased for grouping; `enabled: false` reports as
+`(off)`.
+
+```sql
+WITH
+    first_play AS (
+        SELECT sessionId, min(timestamp) AS t_first_play
+        FROM epas_<shardId>
+        WHERE event = 'playing'
+        GROUP BY sessionId
+    ),
+    -- one row per session: the start audio selection, picked by a composite sort key.
+    -- Key (0, -ts) ranks track events at or before the first playing ahead of the rest and
+    -- takes the latest of them; key (1, ts) is the fallback and takes the earliest event.
+    start_audio AS (
+        SELECT
+            a.sessionId AS sessionId,
+            argMin(JSONExtractBool(a.payload, 'enabled'), (
+                if(fp.t_first_play != 0 AND a.timestamp <= fp.t_first_play, 0, 1),
+                if(fp.t_first_play != 0 AND a.timestamp <= fp.t_first_play,
+                   -toUnixTimestamp64Milli(a.timestamp), toUnixTimestamp64Milli(a.timestamp))
+            )) AS enabled,
+            argMin(JSONExtractString(a.payload, 'language'), (
+                if(fp.t_first_play != 0 AND a.timestamp <= fp.t_first_play, 0, 1),
+                if(fp.t_first_play != 0 AND a.timestamp <= fp.t_first_play,
+                   -toUnixTimestamp64Milli(a.timestamp), toUnixTimestamp64Milli(a.timestamp))
+            )) AS language
+        FROM epas_<shardId> AS a
+        LEFT JOIN first_play AS fp ON fp.sessionId = a.sessionId
+        WHERE a.event = 'audio_track_changed'
+        GROUP BY a.sessionId
+    ),
+    views AS (
+        SELECT DISTINCT sessionId
+        FROM epas_<shardId>
+        WHERE event = 'init'
+    )
+SELECT
+    multiIf(
+        s.sessionId = '', '(not reported)',
+        s.enabled = false, '(off)',
+        s.language = '', '(unknown)',
+        lower(splitByChar('-', s.language)[1])
+    ) AS start_audio_language,
+    count() AS views
+FROM views AS v
+LEFT JOIN start_audio AS s ON s.sessionId = v.sessionId
+GROUP BY start_audio_language
+ORDER BY views DESC;
+```
+
+The start subtitle state is the same query against `event = 'text_track_changed'`: `enabled =
+false` reports as `(off)` (subtitles/captions off), otherwise the lowercased primary subtag of
+`payload.language`. A forced track shown automatically arrives as `enabled: true, forced: true`,
+so it is counted as on, under its language.
+
+### 10.2 Switched during view
+
+**Definition.** A view that changed its selection after playback began: a track event of a given
+kind, **after the session's first `playing`**, whose selection differs from the one in force at
+the first `playing`. Reported as the count and percentage of views (per kind) that switched at
+least once.
+
+```sql
+WITH
+    first_play AS (
+        SELECT sessionId, min(timestamp) AS t_first_play
+        FROM epas_<shardId>
+        WHERE event = 'playing'
+        GROUP BY sessionId
+    ),
+    -- a selection signature per audio event, and whether it falls after the first playing
+    audio AS (
+        SELECT
+            a.sessionId AS sessionId,
+            a.timestamp AS timestamp,
+            a.timestamp > fp.t_first_play AS after_play,
+            concat(
+                toString(JSONExtractBool(a.payload, 'enabled')), '|',
+                lower(splitByChar('-', JSONExtractString(a.payload, 'language'))[1])
+            ) AS selection
+        FROM epas_<shardId> AS a
+        INNER JOIN first_play AS fp ON fp.sessionId = a.sessionId
+        WHERE a.event = 'audio_track_changed'
+    ),
+    per_session AS (
+        SELECT
+            sessionId,
+            -- selection in force at the first playing: the latest at-or-before event
+            argMaxIf(selection, timestamp, after_play = 0) AS start_selection,
+            -- distinct selections seen after the first playing
+            groupUniqArrayIf(selection, after_play = 1) AS after_selections
+        FROM audio
+        GROUP BY sessionId
+    ),
+    views AS (
+        SELECT DISTINCT sessionId
+        FROM epas_<shardId>
+        WHERE event = 'init'
+    )
+SELECT
+    countIf(arrayExists(x -> x != p.start_selection, p.after_selections)) AS views_switched_audio,
+    round(100 * countIf(arrayExists(x -> x != p.start_selection, p.after_selections)) / count(), 2)
+        AS pct_views_switched_audio
+FROM views AS v
+LEFT JOIN per_session AS p ON p.sessionId = v.sessionId;
+```
+
+Swap `event = 'text_track_changed'` for the subtitle-switch equivalent.
+
+### 10.3 Watch time by audio track
+
+**Definition.** How playing time splits across audio tracks. Each `audio_track_changed` event
+opens a selection that stays in force until the next `audio_track_changed` (or the session's last
+event); the playing time inside that interval is attributed to the selection. Playing time is the
+time the playhead is moving, i.e. inside a `playing`→(next `paused`/`buffering`/`seeking`/
+`stopped`) interval; a track interval is intersected with those playing intervals so paused or
+buffering time is not counted. Reported as total playing milliseconds per language (lowercased
+primary subtag).
+
+```sql
+WITH
+    -- playing intervals: each 'playing' runs until the next state-changing event
+    playing_spans AS (
+        SELECT sessionId, t_start, t_end FROM (
+            SELECT
+                sessionId,
+                event,
+                timestamp AS t_start,
+                leadInFrame(timestamp) OVER (
+                    PARTITION BY sessionId ORDER BY timestamp
+                    ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+                ) AS t_end
+            FROM epas_<shardId>
+            WHERE event IN ('playing', 'paused', 'buffering', 'seeking', 'stopped')
+        )
+        WHERE event = 'playing' AND t_end != 0
+    ),
+    -- audio selection intervals: each track event runs until the next one (or session end)
+    audio_spans AS (
+        SELECT
+            sessionId,
+            lower(splitByChar('-', language)[1]) AS language,
+            t_start,
+            if(t_end = 0, (SELECT max(timestamp) FROM epas_<shardId> AS e WHERE e.sessionId = s.sessionId), t_end) AS t_end
+        FROM (
+            SELECT
+                sessionId,
+                JSONExtractString(payload, 'language') AS language,
+                timestamp AS t_start,
+                leadInFrame(timestamp) OVER (
+                    PARTITION BY sessionId ORDER BY timestamp
+                    ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+                ) AS t_end
+            FROM epas_<shardId>
+            WHERE event = 'audio_track_changed'
+        ) AS s
+    )
+SELECT
+    a.language AS audio_language,
+    sum(greatest(0, dateDiff('millisecond',
+        greatest(a.t_start, p.t_start),
+        least(a.t_end, p.t_end)))) AS playing_ms
+FROM audio_spans AS a
+INNER JOIN playing_spans AS p
+    ON p.sessionId = a.sessionId
+   AND p.t_start < a.t_end
+   AND p.t_end > a.t_start
+GROUP BY audio_language
+ORDER BY playing_ms DESC;
+```
+
 ## Known SDK deviations
 
 Some client SDKs currently emit events that deviate from the flow these metrics assume. Until the
@@ -353,3 +546,10 @@ SDK. Each link points to the tracking issue with the full detail.
 - [android#20](https://github.com/Eyevinn/player-analytics-client-sdk-android/issues/20) —
   `stopped` reason is free text instead of the EPAS values. Affects **End reason** (metric 7);
   such values fall into the `other` bucket.
+
+**All SDKs**
+
+- `audio_track_changed` and `text_track_changed` are additive events introduced in EPAS 0.9.0; no
+  SDK emits them yet. Until a client ships them, **Audio and subtitle selection** (metric 10) has
+  no rows and every view reads as `(not reported)`. A client sends them only when the eventsink
+  advertised `epasVersion >= 0.9.0`, so a view against an older eventsink also reports nothing.
