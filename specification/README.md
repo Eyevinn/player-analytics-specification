@@ -362,6 +362,81 @@ Sent when the player successfully switches to a new bitrate.
 }
 ```
 
+#### audio_track_changed
+
+Can be sent after the `loaded` event, before the `stopped` event (like `bitrate_changed`).
+
+Reports which audio track the view is using. The client MUST send it once with the initial
+selection as soon as the player knows its tracks (before or after the first `playing`), then once
+each time the selection changes. It MUST NOT resend an unchanged selection.
+
+```jsonc
+{
+  event: "audio_track_changed",
+  sessionId: "",
+  timestamp: 0,
+  playhead: 0,
+  duration: 0,
+  payload: {
+    enabled: true,      // REQUIRED. false = no audio track selected
+    language?: "en",    // BCP 47 language tag, as the stream declares it
+    label?: "English",
+    codec?: "mp4a.40.2", // RFC 6381 codec string
+    channels?: 2,        // integer number of channels
+  }
+}
+```
+
+`enabled` is REQUIRED. When `enabled` is `false` (no audio track selected) the client MUST omit
+all other fields. The EPAS 0.8.0 rule is kept: a field the client cannot read is omitted, never
+sent as `null`, `""` or `0`.
+
+`language` is sent as the stream declares it, NOT normalised; consumers group by the lowercased
+primary subtag.
+
+A client SHOULD send this event only when the eventsink advertised `epasVersion >= 0.9.0` in the
+init response — an older eventsink rejects an unknown event type with HTTP `400` (the same
+handshake rule as the 0.8.0 heartbeat payload, see
+[Server-populated fields](#server-populated-fields)).
+
+#### text_track_changed
+
+Can be sent after the `loaded` event, before the `stopped` event (like `bitrate_changed`).
+
+Reports which text (subtitle/caption) track the view is using. The client MUST send it once with
+the initial selection as soon as the player knows its tracks (before or after the first
+`playing`), then once each time the selection changes. It MUST NOT resend an unchanged selection.
+
+```jsonc
+{
+  event: "text_track_changed",
+  sessionId: "",
+  timestamp: 0,
+  playhead: 0,
+  duration: 0,
+  payload: {
+    enabled: true,         // REQUIRED. false = subtitles/captions off
+    language?: "en",       // BCP 47 language tag, as the stream declares it
+    label?: "English",
+    kind?: "subtitles",    // "subtitles" | "captions"
+    forced?: false,        // true for a forced track shown automatically
+  }
+}
+```
+
+`enabled` is REQUIRED. When `enabled` is `false` (subtitles/captions off) the client MUST omit
+all other fields. The EPAS 0.8.0 rule is kept: a field the client cannot read is omitted, never
+sent as `null`, `""` or `0`.
+
+`language` is sent as the stream declares it, NOT normalised; consumers group by the lowercased
+primary subtag. A forced track that is shown automatically is reported with `enabled: true` and
+`forced: true`.
+
+A client SHOULD send this event only when the eventsink advertised `epasVersion >= 0.9.0` in the
+init response — an older eventsink rejects an unknown event type with HTTP `400` (the same
+handshake rule as the 0.8.0 heartbeat payload, see
+[Server-populated fields](#server-populated-fields)).
+
 #### stopped
 
 Sent when playback stops.
