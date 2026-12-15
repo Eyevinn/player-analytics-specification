@@ -321,6 +321,110 @@ WHERE event = 'heartbeat'
   AND JSONHas(payload, 'liveLatencyMs');
 ```
 
+## 10. Experience score
+
+**Definition.** A single per-view score from 0 to 100 that folds startup and playback
+smoothness into one number, so a view can be judged good or bad at a glance. Views are the
+sessions defined in [View](#1-view) — sessions with an `init` event. Each view is scored as
+follows:
+
+| Case | Score |
+|------|-------|
+| Has any `error` event (see [Playback failure](#5-playback-failure)) | `0` |
+| Has a `playing` event and no `error` | `100 × Startup × Smoothness` |
+| No `playing`, no `error`, lasted 1 s or more (first to last event) | `50` |
+| No `playing`, no `error`, lasted under 1 s | not scored |
+
+The two factors are each between 0 and 1:
+
+- **Startup** = `8 / (8 + startup time in seconds)`, where startup time is the `loading`→`loaded`
+  interval defined in [Startup time](#3-startup-time). A view with no startup measurement (it is
+  missing `loading` or `loaded`) uses `1.0`, so a played view is never penalised for a startup it
+  did not report. Worked values: a 1 s startup gives `8 / 9 = 0.89`, 2 s gives `8 / 10 = 0.80`,
+  and 8 s gives `8 / 16 = 0.50`.
+- **Smoothness** = `max(0, 1 − 5 × rebuffer ratio)`, where the rebuffer ratio is stalled time
+  divided by the time from the first `playing` to the last event of the view (stalls included).
+  Stalled time is summed over each `buffering` that starts a stall after the first `playing` (the
+  rebuffer rule in [Rebuffer](#4-rebuffer)): each such `buffering` runs to the next
+  buffering-state event, or to the last event of the view when none follows. Worked values: 0 %
+  stalled gives `1 − 0 = 1.0`, 10 % stalled gives `1 − 0.5 = 0.5`, and 20 % stalled gives
+  `max(0, 1 − 1) = 0` (20 % is the point where smoothness reaches zero).
+
+Reported as the average score over scored views, together with the share of **played** views
+(a `playing` event and no `error`) that score 90 or more — a simple "good experience" rate.
+
+The constants in the formula — the 8 s half-point for startup, the factor 5 on the rebuffer
+ratio, the 50 awarded to a view that exits after a second without playing, and the 1 s cut-off
+below which an exit is not scored — are **versioned with this document**: they are part of the
+definition, not tunables, so the same events always yield the same EPAS Experience score. The
+inputs follow the CTA-2066 terms for the underlying signals — video start
+time, video start failure, exit before video start, and rebuffering ratio — so the score is
+built from standard quality signals rather than bespoke ones. A consumer is free to reweight the
+factors or change the constants in their own SQL, but a reweighted score MUST NOT be called the
+EPAS Experience score.
+
+```sql
+WITH
+    per_session AS (
+        SELECT sessionId,
+            countIf(event = 'error') > 0 AS failed,
+            countIf(event = 'playing') > 0 AS started,
+            countIf(event = 'loading') > 0 AND countIf(event = 'loaded') > 0 AS has_startup,
+            dateDiff('millisecond', minIf(timestamp, event = 'loading'), minIf(timestamp, event = 'loaded')) AS startup_ms,
+            dateDiff('millisecond', min(timestamp), max(timestamp)) AS view_ms,
+            minIf(timestamp, event = 'playing') AS t_first_play,
+            max(timestamp) AS t_last
+        FROM epas_<shardId>
+        GROUP BY sessionId
+        HAVING countIf(event = 'init') > 0
+    ),
+    buf AS (
+        SELECT e.sessionId AS sessionId, e.event AS event, e.timestamp AS ts,
+            leadInFrame(e.timestamp, 1, toDateTime64(0, 3)) OVER (PARTITION BY e.sessionId ORDER BY e.timestamp ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS next_ts
+        FROM epas_<shardId> AS e
+        INNER JOIN per_session AS p ON p.sessionId = e.sessionId
+        WHERE p.started AND e.event IN ('buffering', 'buffered') AND e.timestamp >= p.t_first_play
+    ),
+    stalls AS (
+        SELECT b.sessionId AS sessionId,
+               sumIf(greatest(0, dateDiff('millisecond', b.ts, if(b.next_ts > toDateTime64(0, 3), b.next_ts, p.t_last))), b.event = 'buffering') AS stalled_ms
+        FROM buf AS b INNER JOIN per_session AS p ON p.sessionId = b.sessionId
+        GROUP BY b.sessionId
+    ),
+    scored AS (
+        SELECT multiIf(
+                p.failed, 0,
+                p.started, 100 * (8 / (8 + if(p.has_startup, greatest(0, p.startup_ms), 0) / 1000)) * least(1, greatest(0, 1 - 5 * coalesce(s.stalled_ms, 0) / greatest(1, dateDiff('millisecond', p.t_first_play, p.t_last)))),
+                p.view_ms >= 1000, 50,
+                NULL) AS score,
+            p.started AND NOT p.failed AS played
+        FROM per_session AS p LEFT JOIN stalls AS s ON s.sessionId = p.sessionId
+    )
+SELECT round(avg(score), 1) AS experience_score,
+    round(100 * countIf(played AND score >= 90) / nullIf(countIf(played), 0), 1) AS pct_played_views_90_plus,
+    count(score) AS scored_views
+FROM scored;
+```
+
+**Worked example.** Take five views:
+
+| View | What happened | Score |
+|------|---------------|-------|
+| A | `error` during the session | `0` |
+| B | played, 2 s startup, no stalls | `100 × 0.80 × 1 = 80` |
+| C | played, 0.5 s startup, 10 % stalled | `100 × 0.941 × 0.5 = 47.1` |
+| D | exited after 4 s without playing | `50` |
+| E | exited after 0.3 s without playing | not scored |
+
+E lasted under a second without playing, so it is not scored and does not enter any of the
+aggregates. The reported numbers are:
+
+- **experience_score** = `(0 + 80 + 47.1 + 50) / 4 = 44.3` (average over the four scored views
+  A, B, C, D).
+- **pct_played_views_90_plus** = `0 %` — the played views are B (80) and C (47.1), and neither
+  reaches 90.
+- **scored_views** = `4`.
+
 ## Known SDK deviations
 
 Some client SDKs currently emit events that deviate from the flow these metrics assume. Until the
