@@ -321,7 +321,111 @@ WHERE event = 'heartbeat'
   AND JSONHas(payload, 'liveLatencyMs');
 ```
 
-## 10. Audio and subtitle selection
+## 10. Experience score
+
+**Definition.** A single per-view score from 0 to 100 that folds startup and playback
+smoothness into one number, so a view can be judged good or bad at a glance. Views are the
+sessions defined in [View](#1-view) — sessions with an `init` event. Each view is scored as
+follows:
+
+| Case | Score |
+|------|-------|
+| Has any `error` event (see [Playback failure](#5-playback-failure)) | `0` |
+| Has a `playing` event and no `error` | `100 × Startup × Smoothness` |
+| No `playing`, no `error`, lasted 1 s or more (first to last event) | `50` |
+| No `playing`, no `error`, lasted under 1 s | not scored |
+
+The two factors are each between 0 and 1:
+
+- **Startup** = `8 / (8 + startup time in seconds)`, where startup time is the `loading`→`loaded`
+  interval defined in [Startup time](#3-startup-time). A view with no startup measurement (it is
+  missing `loading` or `loaded`) uses `1.0`, so a played view is never penalised for a startup it
+  did not report. Worked values: a 1 s startup gives `8 / 9 = 0.89`, 2 s gives `8 / 10 = 0.80`,
+  and 8 s gives `8 / 16 = 0.50`.
+- **Smoothness** = `max(0, 1 − 5 × rebuffer ratio)`, where the rebuffer ratio is stalled time
+  divided by the time from the first `playing` to the last event of the view (stalls included).
+  Stalled time is summed over each `buffering` that starts a stall after the first `playing` (the
+  rebuffer rule in [Rebuffer](#4-rebuffer)): each such `buffering` runs to the next
+  buffering-state event, or to the last event of the view when none follows. Worked values: 0 %
+  stalled gives `1 − 0 = 1.0`, 10 % stalled gives `1 − 0.5 = 0.5`, and 20 % stalled gives
+  `max(0, 1 − 1) = 0` (20 % is the point where smoothness reaches zero).
+
+Reported as the average score over scored views, together with the share of **played** views
+(a `playing` event and no `error`) that score 90 or more — a simple "good experience" rate.
+
+The constants in the formula — the 8 s half-point for startup, the factor 5 on the rebuffer
+ratio, the 50 awarded to a view that exits after a second without playing, and the 1 s cut-off
+below which an exit is not scored — are **versioned with this document**: they are part of the
+definition, not tunables, so the same events always yield the same EPAS Experience score. The
+inputs follow the CTA-2066 terms for the underlying signals — video start
+time, video start failure, exit before video start, and rebuffering ratio — so the score is
+built from standard quality signals rather than bespoke ones. A consumer is free to reweight the
+factors or change the constants in their own SQL, but a reweighted score MUST NOT be called the
+EPAS Experience score.
+
+```sql
+WITH
+    per_session AS (
+        SELECT sessionId,
+            countIf(event = 'error') > 0 AS failed,
+            countIf(event = 'playing') > 0 AS started,
+            countIf(event = 'loading') > 0 AND countIf(event = 'loaded') > 0 AS has_startup,
+            dateDiff('millisecond', minIf(timestamp, event = 'loading'), minIf(timestamp, event = 'loaded')) AS startup_ms,
+            dateDiff('millisecond', min(timestamp), max(timestamp)) AS view_ms,
+            minIf(timestamp, event = 'playing') AS t_first_play,
+            max(timestamp) AS t_last
+        FROM epas_<shardId>
+        GROUP BY sessionId
+        HAVING countIf(event = 'init') > 0
+    ),
+    buf AS (
+        SELECT e.sessionId AS sessionId, e.event AS event, e.timestamp AS ts,
+            leadInFrame(e.timestamp, 1, toDateTime64(0, 3)) OVER (PARTITION BY e.sessionId ORDER BY e.timestamp ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING) AS next_ts
+        FROM epas_<shardId> AS e
+        INNER JOIN per_session AS p ON p.sessionId = e.sessionId
+        WHERE p.started AND e.event IN ('buffering', 'buffered') AND e.timestamp >= p.t_first_play
+    ),
+    stalls AS (
+        SELECT b.sessionId AS sessionId,
+               sumIf(greatest(0, dateDiff('millisecond', b.ts, if(b.next_ts > toDateTime64(0, 3), b.next_ts, p.t_last))), b.event = 'buffering') AS stalled_ms
+        FROM buf AS b INNER JOIN per_session AS p ON p.sessionId = b.sessionId
+        GROUP BY b.sessionId
+    ),
+    scored AS (
+        SELECT multiIf(
+                p.failed, 0,
+                p.started, 100 * (8 / (8 + if(p.has_startup, greatest(0, p.startup_ms), 0) / 1000)) * least(1, greatest(0, 1 - 5 * coalesce(s.stalled_ms, 0) / greatest(1, dateDiff('millisecond', p.t_first_play, p.t_last)))),
+                p.view_ms >= 1000, 50,
+                NULL) AS score,
+            p.started AND NOT p.failed AS played
+        FROM per_session AS p LEFT JOIN stalls AS s ON s.sessionId = p.sessionId
+    )
+SELECT round(avg(score), 1) AS experience_score,
+    round(100 * countIf(played AND score >= 90) / nullIf(countIf(played), 0), 1) AS pct_played_views_90_plus,
+    count(score) AS scored_views
+FROM scored;
+```
+
+**Worked example.** Take five views:
+
+| View | What happened | Score |
+|------|---------------|-------|
+| A | `error` during the session | `0` |
+| B | played, 2 s startup, no stalls | `100 × 0.80 × 1 = 80` |
+| C | played, 0.5 s startup, 10 % stalled | `100 × 0.941 × 0.5 = 47.1` |
+| D | exited after 4 s without playing | `50` |
+| E | exited after 0.3 s without playing | not scored |
+
+E lasted under a second without playing, so it is not scored and does not enter any of the
+aggregates. The reported numbers are:
+
+- **experience_score** = `(0 + 80 + 47.1 + 50) / 4 = 44.3` (average over the four scored views
+  A, B, C, D).
+- **pct_played_views_90_plus** = `0 %` — the played views are B (80) and C (47.1), and neither
+  reaches 90.
+- **scored_views** = `4`.
+
+## 11. Audio and subtitle selection
 
 **Definition.** Which audio language and subtitle state each view used, from the
 `audio_track_changed` and `text_track_changed` events (EPAS 0.9.0). A client sends each event
@@ -336,7 +440,7 @@ Because the events are additive and new in 0.9.0, a view produces these rows onl
 emits the events (see [Known SDK deviations](#known-sdk-deviations)); views from older clients
 fall into `(not reported)`.
 
-### 10.1 Start audio language / start subtitle state
+### 11.1 Start audio language / start subtitle state
 
 **Definition.** The selection a view started with. For each session and each track kind, the start
 selection is the **last track event at or before the session's first `playing`**; if there is no
@@ -398,11 +502,12 @@ false` reports as `(off)` (subtitles/captions off), otherwise the lowercased pri
 `payload.language`. A forced track shown automatically arrives as `enabled: true, forced: true`,
 so it is counted as on, under its language.
 
-### 10.2 Switched during view
+### 11.2 Switched during view
 
 **Definition.** A view that changed its selection after playback began: a track event of a given
-kind, **after the session's first `playing`**, whose selection differs from the one in force at
-the first `playing`. Reported as the count and percentage of views (per kind) that switched at
+kind, **after the session's first `playing`**, whose selection differs from the start selection
+(11.1). A client may send the initial selection just after the first `playing`; that event is the
+start selection, not a switch. Reported as the count and percentage of views (per kind) that switched at
 least once.
 
 ```sql
@@ -430,8 +535,11 @@ WITH
     per_session AS (
         SELECT
             sessionId,
-            -- selection in force at the first playing: the latest at-or-before event
-            argMaxIf(selection, timestamp, after_play = 0) AS start_selection,
+            -- start selection (11.1): the latest event at or before the first playing, else
+            -- the first event, so an initial selection sent late is not counted as a switch
+            if(countIf(after_play = 0) > 0,
+               argMaxIf(selection, timestamp, after_play = 0),
+               argMin(selection, timestamp)) AS start_selection,
             -- distinct selections seen after the first playing
             groupUniqArrayIf(selection, after_play = 1) AS after_selections
         FROM audio
@@ -452,67 +560,84 @@ LEFT JOIN per_session AS p ON p.sessionId = v.sessionId;
 
 Swap `event = 'text_track_changed'` for the subtitle-switch equivalent.
 
-### 10.3 Watch time by audio track
+### 11.3 Watch time by audio track
 
 **Definition.** How playing time splits across audio tracks. Each `audio_track_changed` event
-opens a selection that stays in force until the next `audio_track_changed` (or the session's last
-event); the playing time inside that interval is attributed to the selection. Playing time is the
-time the playhead is moving, i.e. inside a `playing`→(next `paused`/`buffering`/`seeking`/
-`stopped`) interval; a track interval is intersected with those playing intervals so paused or
-buffering time is not counted. Reported as total playing milliseconds per language (lowercased
-primary subtag).
+opens a selection that stays in force until the next `audio_track_changed`, or the session's last
+event if none follows; the playing time inside that interval is attributed to the selection.
+Playing time is the time the playhead is moving: from a `playing` to the next `playing`, `paused`,
+`buffering`, `seeking` or `stopped`, or the session's last event if none follows. Paused,
+buffering and seeking time is not counted, and neither is playing time before the session's first
+track event. Reported as total playing milliseconds per language (lowercased primary subtag), with
+`(off)` and `(unknown)` as in 11.1.
 
 ```sql
 WITH
-    -- playing intervals: each 'playing' runs until the next state-changing event
-    playing_spans AS (
-        SELECT sessionId, t_start, t_end FROM (
-            SELECT
-                sessionId,
-                event,
-                timestamp AS t_start,
-                leadInFrame(timestamp) OVER (
-                    PARTITION BY sessionId ORDER BY timestamp
-                    ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
-                ) AS t_end
-            FROM epas_<shardId>
-            WHERE event IN ('playing', 'paused', 'buffering', 'seeking', 'stopped')
-        )
-        WHERE event = 'playing' AND t_end != 0
+    session_end AS (
+        SELECT sessionId, max(timestamp) AS t_last
+        FROM epas_<shardId>
+        GROUP BY sessionId
     ),
-    -- audio selection intervals: each track event runs until the next one (or session end)
-    audio_spans AS (
+    -- each playback-state event with the next one; leadInFrame returns the epoch when none follows
+    state_events AS (
         SELECT
             sessionId,
-            lower(splitByChar('-', language)[1]) AS language,
-            t_start,
-            if(t_end = 0, (SELECT max(timestamp) FROM epas_<shardId> AS e WHERE e.sessionId = s.sessionId), t_end) AS t_end
-        FROM (
-            SELECT
-                sessionId,
-                JSONExtractString(payload, 'language') AS language,
-                timestamp AS t_start,
-                leadInFrame(timestamp) OVER (
-                    PARTITION BY sessionId ORDER BY timestamp
-                    ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
-                ) AS t_end
-            FROM epas_<shardId>
-            WHERE event = 'audio_track_changed'
-        ) AS s
+            event,
+            timestamp AS t_start,
+            leadInFrame(timestamp, 1, toDateTime64(0, 3)) OVER (
+                PARTITION BY sessionId ORDER BY timestamp
+                ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+            ) AS t_next
+        FROM epas_<shardId>
+        WHERE event IN ('playing', 'paused', 'buffering', 'seeking', 'stopped')
+    ),
+    playing_spans AS (
+        SELECT
+            s.sessionId AS sessionId,
+            s.t_start   AS t_start,
+            if(s.t_next > toDateTime64(0, 3), s.t_next, e.t_last) AS t_end
+        FROM state_events AS s
+        INNER JOIN session_end AS e ON e.sessionId = s.sessionId
+        WHERE s.event = 'playing'
+    ),
+    track_events AS (
+        SELECT
+            sessionId,
+            multiIf(
+                JSONExtractBool(payload, 'enabled') = 0, '(off)',
+                JSONExtractString(payload, 'language') = '', '(unknown)',
+                lower(splitByChar('-', JSONExtractString(payload, 'language'))[1])
+            ) AS language,
+            timestamp AS t_start,
+            leadInFrame(timestamp, 1, toDateTime64(0, 3)) OVER (
+                PARTITION BY sessionId ORDER BY timestamp
+                ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+            ) AS t_next
+        FROM epas_<shardId>
+        WHERE event = 'audio_track_changed'
+    ),
+    audio_spans AS (
+        SELECT
+            te.sessionId AS sessionId,
+            te.language  AS language,
+            te.t_start   AS t_start,
+            if(te.t_next > toDateTime64(0, 3), te.t_next, e.t_last) AS t_end
+        FROM track_events AS te
+        INNER JOIN session_end AS e ON e.sessionId = te.sessionId
     )
 SELECT
     a.language AS audio_language,
+    -- overlap of the two intervals; 0 when they do not meet
     sum(greatest(0, dateDiff('millisecond',
         greatest(a.t_start, p.t_start),
         least(a.t_end, p.t_end)))) AS playing_ms
 FROM audio_spans AS a
-INNER JOIN playing_spans AS p
-    ON p.sessionId = a.sessionId
-   AND p.t_start < a.t_end
-   AND p.t_end > a.t_start
+INNER JOIN playing_spans AS p ON p.sessionId = a.sessionId
 GROUP BY audio_language
 ORDER BY playing_ms DESC;
 ```
+
+Swap `event = 'text_track_changed'` for watch time by subtitle language.
 
 ## Known SDK deviations
 
@@ -550,6 +675,6 @@ SDK. Each link points to the tracking issue with the full detail.
 **All SDKs**
 
 - `audio_track_changed` and `text_track_changed` are additive events introduced in EPAS 0.9.0; no
-  SDK emits them yet. Until a client ships them, **Audio and subtitle selection** (metric 10) has
+  SDK emits them yet. Until a client ships them, **Audio and subtitle selection** (metric 11) has
   no rows and every view reads as `(not reported)`. A client sends them only when the eventsink
   advertised `epasVersion >= 0.9.0`, so a view against an older eventsink also reports nothing.
